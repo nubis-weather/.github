@@ -65,7 +65,7 @@ jobs:
         if: inputs.kind == 'chart'
         with:
           version: v4.2.4
-      - uses: fluxcd/flux-schema/actions/setup@f4ef1813dc8e5388c0f56bc16d7fe16ecfc0e023 # v0.18.0
+      - uses: fluxcd/flux-schema/actions/setup@e7bbf7df6b65276c0b208162ff4d6d6c2ca57eb5 # v0.18.1
         if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
         with:
           version: v0.18.0
