@@ -22,4 +22,4 @@ Nubis Weather is a fictive weather company. This is a demo organization for Flux
 - `k8s-charts` — Shared `microservice` Helm chart for deploying the services.
 - `k8s-apps` — Nubis tenant configuration and per-environment overlays.
 - `k8s-fleet` — Cluster definitions, shared infrastructure and tenant registration.
-- `sandbox` — Repository rulesets and tools to bootstrap, baseline, reset and switch demo environments.
+- `org-admin` — Repository rulesets and tools to bootstrap, baseline, reset and switch demo environments.
