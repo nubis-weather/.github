@@ -51,6 +51,7 @@ jobs:
           file: ${{ inputs.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: false
+          build-args: REVISION=${{ github.sha }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: inputs.kind == 'actions'
         with:

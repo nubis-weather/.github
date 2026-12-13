@@ -75,6 +75,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
+          build-args: REVISION=${{ github.sha }}
       - name: Check published digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
