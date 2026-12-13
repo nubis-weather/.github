@@ -7,7 +7,7 @@ The [organization profile](profile/README.md) describes the demo and its reposit
 | [`image.yaml`](.github/workflows/image.yaml) | Publishes a multi-platform image tagged `main` and `main-<full commit SHA>`. Uses the Dockerfile’s last commit time for the build timestamp. Passes the commit SHA as the `REVISION` build arg. | `digest`: published image index digest | `contents: read`, `packages: write` |
 | [`chart.yaml`](.github/workflows/chart.yaml) | Packages one Helm chart and pushes it to GHCR at the requested version. | `digest`: chart manifest digest | `contents: read`, `packages: write` |
 | [`artifact.yaml`](.github/workflows/artifact.yaml) | Compares a directory with the `latest` Flux OCI artifact and pushes only if it changed or is new. | `pushed`: `'true'` or `'false'`; `digest`: new or unchanged artifact digest | `contents: read`, `packages: write` |
-| [`validate.yaml`](.github/workflows/validate.yaml) | Lints Actions workflows, builds images without pushing, or validates rendered Kubernetes manifests. | None | `contents: read` |
+| [`validate.yaml`](.github/workflows/validate.yaml) | Lints Actions workflows, builds images without pushing, validates Helm charts, or validates every Kubernetes manifest and kustomize overlay in the repository. | None | `contents: read` |
 
 Grant `id-token: write` and `packages: write` to the caller’s **sign** job. It logs in to GHCR independently using its own job token.
 
@@ -20,7 +20,7 @@ This repository is released on `vX.Y.Z` tags; replace `<release commit SHA>` in 
 - **Image:** `image` is the untagged image name (empty defaults to `ghcr.io/${{ github.repository }}`). `context` is the build context (default `.`); `dockerfile` is relative to the repository root (default `Dockerfile`). `platforms` defaults to `linux/amd64,linux/arm64`.
 - **Chart:** `path` is the chart directory. `version` must be numeric `MAJOR.MINOR.PATCH`, without `v`. Both are required. Versions are immutable. `registry` defaults to `oci://ghcr.io/${{ github.repository_owner }}/charts`; Helm appends the chart name.
 - **Artifact:** `path` is the directory to package using Flux’s default exclusions. `repository` is the lowercase OCI repository, without `oci://`, tag or digest. Both are required.
-- **Validate:** `kind` is required. `actions` runs actionlint v1.7.12 over the repository’s workflows. `image` builds for `linux/amd64,linux/arm64` without pushing and accepts the same `context` and `dockerfile` inputs as the publisher. `chart` runs `helm lint` and validates `helm template --include-crds` output; `kustomize` validates `kubectl kustomize` output. Both manifest checks use the `ecosystem` schema set and require `paths`, one directory per line. For `chart`, optional `values` is a single values file relative to the repository root, passed to both lint and template for each directory.
+- **Validate:** `kind` is required. `actions` runs actionlint v1.7.12 over the repository’s workflows. `image` builds for `linux/amd64,linux/arm64` without pushing and accepts the same `context` and `dockerfile` inputs as the publisher. `chart` runs `helm lint` and validates `helm template --include-crds` output against the `ecosystem` schema set; it requires `paths`, one chart directory per line, and optional `values` is a single values file relative to the repository root, passed to both lint and template for each directory. `manifests` runs the Flux Schema validate action over the whole repository: it finds every kustomize overlay and standalone manifest, renders the overlays and validates everything; it takes no `paths`.
 
 ## Service: check the image on pull requests
 
@@ -177,23 +177,19 @@ jobs:
           fi
 ```
 
-## k8s-apps: validate overlays on pull requests
+## k8s-apps: validate manifests on pull requests
 
 ```yaml
-name: Check overlays
+name: Validate
 on: pull_request
 
 jobs:
-  overlays:
+  manifests:
     uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v1.0.0
     permissions:
       contents: read
     with:
-      kind: kustomize
-      paths: |
-        components/nubis/dev
-        components/nubis/preview
-        components/nubis/production
+      kind: manifests
 ```
 
-The required check context is `<caller job> / validate`: `overlays / validate` in this example. This repository’s [`lint.yaml`](.github/workflows/lint.yaml) uses `kind: actions` on pull requests and pushes to `main`, producing `lint / validate`.
+The required check context is `<caller job> / validate`: `manifests / validate` in this example. This repository’s [`lint.yaml`](.github/workflows/lint.yaml) uses `kind: actions` on pull requests and pushes to `main`, producing `lint / validate`.

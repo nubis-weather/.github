@@ -34,8 +34,8 @@ jobs:
           PATHS: ${{ inputs.paths }}
         run: |
           case "$KIND" in
-            actions|image) ;;
-            chart|kustomize)
+            actions|image|manifests) ;;
+            chart)
               if [[ ! "$PATHS" =~ [^[:space:]] ]]; then
                 echo "At least one directory is required for $KIND validation" >&2
                 exit 1
@@ -67,14 +67,15 @@ jobs:
         with:
           version: v4.2.4
       - uses: fluxcd/flux-schema/actions/setup@e7bbf7df6b65276c0b208162ff4d6d6c2ca57eb5 # v0.18.1
-        if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
+        if: inputs.kind == 'chart' || inputs.kind == 'manifests'
         with:
           version: v0.18.1
-      - name: Validate manifests
-        if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
+      - uses: fluxcd/flux-schema/actions/validate@e7bbf7df6b65276c0b208162ff4d6d6c2ca57eb5 # v0.18.1
+        if: inputs.kind == 'manifests'
+      - name: Validate charts
+        if: inputs.kind == 'chart'
         shell: bash
         env:
-          KIND: ${{ inputs.kind }}
           PATHS: ${{ inputs.paths }}
           VALUES: ${{ inputs.values }}
         run: |
@@ -84,13 +85,9 @@ jobs:
           fi
           while IFS= read -r dir; do
             [[ -n "$dir" ]] || continue
-            if [[ "$KIND" == chart ]]; then
-              if yq -e 'has("dependencies")' "$dir/Chart.yaml" >/dev/null; then
-                helm dependency build "$dir"
-              fi
-              helm lint "$dir" "${values_args[@]}"
-              helm template --include-crds "$dir" "${values_args[@]}" | flux-schema validate -s ecosystem
-            else
-              kubectl kustomize "$dir" | flux-schema validate -s ecosystem
+            if yq -e 'has("dependencies")' "$dir/Chart.yaml" >/dev/null; then
+              helm dependency build "$dir"
             fi
+            helm lint "$dir" "${values_args[@]}"
+            helm template --include-crds "$dir" "${values_args[@]}" | flux-schema validate -s ecosystem
           done <<< "$PATHS"
