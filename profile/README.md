@@ -10,16 +10,16 @@ Nubis Weather is a fictive weather company. This is a demo organization for Flux
 
 ## Repositories
 
-- `.github` — Organization profile and reusable GitHub Actions workflows.
-- `service-template` — Starting point for all seven service repositories.
-- `nubis` — Weather application with a web UI and mobile API.
-- `nowcast` — Nowcast backend service image.
-- `forecast` — Forecast backend service image.
-- `climate` — Climate backend service image.
-- `station` — Weather station backend service image.
-- `satellite` — Satellite backend service image.
-- `radar` — Radar backend service image.
-- `k8s-charts` — Shared `microservice` Helm chart for deploying the services.
-- `k8s-apps` — Nubis tenant configuration and per-environment overlays.
-- `k8s-fleet` — Cluster definitions, shared infrastructure and tenant registration.
-- `org-admin` — Repository rulesets and tools to bootstrap, baseline, reset and switch demo environments.
+- [`.github`](https://github.com/nubis-weather/.github) — Organization profile and reusable GitHub Actions workflows.
+- [`service-template`](https://github.com/nubis-weather/service-template) — Starting point for all seven service repositories.
+- [`nubis`](https://github.com/nubis-weather/nubis) — Weather application with a web UI and mobile API.
+- [`nowcast`](https://github.com/nubis-weather/nowcast) — Nowcast backend service image.
+- [`forecast`](https://github.com/nubis-weather/forecast) — Forecast backend service image.
+- [`climate`](https://github.com/nubis-weather/climate) — Climate backend service image.
+- [`station`](https://github.com/nubis-weather/station) — Weather station backend service image.
+- [`satellite`](https://github.com/nubis-weather/satellite) — Satellite backend service image.
+- [`radar`](https://github.com/nubis-weather/radar) — Radar backend service image.
+- [`k8s-charts`](https://github.com/nubis-weather/k8s-charts) — Shared `microservice` Helm chart for deploying the services.
+- [`k8s-apps`](https://github.com/nubis-weather/k8s-apps) — Nubis tenant configuration and per-environment overlays.
+- [`k8s-fleet`](https://github.com/nubis-weather/k8s-fleet) — Cluster definitions, shared infrastructure and tenant registration.
+- [`org-admin`](https://github.com/nubis-weather/org-admin) — Repository rulesets and tools to bootstrap, baseline, reset and switch demo environments.
