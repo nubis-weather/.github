@@ -1,0 +1,80 @@
+name: Publish Helm chart
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      registry:
+        type: string
+        default: oci://ghcr.io/${{ github.repository_owner }}/charts
+    outputs:
+      digest:
+        description: Published chart manifest digest
+        value: ${{ jobs.chart.outputs.digest }}
+
+jobs:
+  chart:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-chart-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.2.4
+      - name: Package chart
+        id: package
+        env:
+          CHART: ${{ inputs.path }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Chart version must be MAJOR.MINOR.PATCH without a leading v' >&2
+            exit 1
+          fi
+          dir=$(mktemp -d "$RUNNER_TEMP/chart.XXXXXXXX")
+          if yq -e 'has("dependencies")' "$CHART/Chart.yaml" >/dev/null; then
+            helm dependency build "$CHART"
+          fi
+          helm package "$CHART" --version "$VERSION" --destination "$dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "$GITHUB_TOKEN" | helm registry login ghcr.io \
+            --username "$GITHUB_ACTOR" --password-stdin
+      - name: Push chart
+        id: push
+        shell: bash
+        env:
+          CHART: ${{ inputs.path }}
+          VERSION: ${{ inputs.version }}
+          DIR: ${{ steps.package.outputs.dir }}
+          REGISTRY: ${{ inputs.registry }}
+        run: |
+          name=$(yq -er '.name' "$CHART/Chart.yaml")
+          if helm show chart "${REGISTRY%/}/$name" --version "$VERSION" >/dev/null 2>"$DIR/lookup.log"; then
+            echo "Chart $name version $VERSION already exists" >&2
+            exit 1
+          elif ! grep -Eiq ': not found$|: (manifest_unknown|name_unknown):|: 404 not found' "$DIR/lookup.log"; then
+            cat "$DIR/lookup.log" >&2
+            exit 1
+          fi
+          helm push "$DIR"/*.tgz "$REGISTRY" 2>&1 | tee "$DIR/push.log"
+          digest=$(sed -nE 's/^Digest: (sha256:[a-f0-9]{64})$/\1/p' "$DIR/push.log")
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"

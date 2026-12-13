@@ -1,0 +1,95 @@
+name: Validate
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        type: string
+        required: true
+      paths:
+        type: string
+        default: ''
+      values:
+        type: string
+        default: ''
+      dockerfile:
+        type: string
+        default: Dockerfile
+      context:
+        type: string
+        default: .
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check validation inputs
+        env:
+          KIND: ${{ inputs.kind }}
+          PATHS: ${{ inputs.paths }}
+        run: |
+          case "$KIND" in
+            actions|image) ;;
+            chart|kustomize)
+              if [[ ! "$PATHS" =~ [^[:space:]] ]]; then
+                echo "At least one directory is required for $KIND validation" >&2
+                exit 1
+              fi ;;
+            *) echo "Unknown validation kind: $KIND" >&2; exit 1 ;;
+          esac
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: inputs.kind == 'image'
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: inputs.kind == 'image'
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.kind == 'actions'
+        with:
+          go-version: 1.27.x
+          cache: false
+      - name: Lint workflows
+        if: inputs.kind == 'actions'
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        if: inputs.kind == 'chart'
+        with:
+          version: v4.2.4
+      - uses: fluxcd/flux-schema/actions/setup@f4ef1813dc8e5388c0f56bc16d7fe16ecfc0e023 # v0.18.0
+        if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
+        with:
+          version: v0.18.0
+      - name: Validate manifests
+        if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
+        shell: bash
+        env:
+          KIND: ${{ inputs.kind }}
+          PATHS: ${{ inputs.paths }}
+          VALUES: ${{ inputs.values }}
+        run: |
+          values_args=()
+          if [[ -n "$VALUES" ]]; then
+            values_args=(-f "$VALUES")
+          fi
+          while IFS= read -r dir; do
+            [[ -n "$dir" ]] || continue
+            if [[ "$KIND" == chart ]]; then
+              if yq -e 'has("dependencies")' "$dir/Chart.yaml" >/dev/null; then
+                helm dependency build "$dir"
+              fi
+              helm lint "$dir" "${values_args[@]}"
+              helm template --include-crds "$dir" "${values_args[@]}" | flux-schema validate -s ecosystem
+            else
+              kubectl kustomize "$dir" | flux-schema validate -s ecosystem
+            fi
+          done <<< "$PATHS"

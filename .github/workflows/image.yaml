@@ -1,0 +1,81 @@
+name: Service image
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        type: string
+        default: ''
+      context:
+        type: string
+        default: .
+      dockerfile:
+        type: string
+        default: Dockerfile
+      platforms:
+        type: string
+        default: linux/amd64,linux/arm64
+    outputs:
+      digest:
+        description: Published image index digest
+        value: ${{ jobs.image.outputs.digest }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-image-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read Dockerfile timestamp
+        id: epoch
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          epoch=$(git log -1 --format=%ct -- "$DOCKERFILE")
+          test -n "$epoch"
+          echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
+        with:
+          images: ${{ inputs.image || format('ghcr.io/{0}', github.repository) }}
+          tags: |
+            type=raw,value=main
+            type=sha,prefix=main-,format=long
+          flavor: latest=false
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          annotations: org.opencontainers.image.revision=${{ github.sha }}
+      - name: Build image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.epoch.outputs.epoch }}
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          outputs: type=image,push=true,rewrite-timestamp=true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+      - name: Check published digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: test -n "$DIGEST"

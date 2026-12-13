@@ -1,0 +1,14 @@
+name: Lint workflows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  lint:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate.yaml
+    with:
+      kind: actions

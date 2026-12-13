@@ -1,0 +1,61 @@
+name: Publish Flux artifact
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        type: string
+        required: true
+      repository:
+        type: string
+        required: true
+    outputs:
+      pushed:
+        description: Whether a new artifact was pushed
+        value: ${{ jobs.artifact.outputs.pushed }}
+      digest:
+        description: Digest of the new or unchanged artifact
+        value: ${{ jobs.artifact.outputs.digest }}
+
+jobs:
+  artifact:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-artifact-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      pushed: ${{ steps.push.outputs.pushed }}
+      digest: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+        with:
+          version: v2.10.2
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: controlplaneio-fluxcd/distribution/actions/push@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+        id: push
+        with:
+          path: ${{ inputs.path }}
+          repository: ${{ inputs.repository }}
+          diff-tag: latest
+      - name: Resolve artifact digest
+        id: resolve
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          if [[ "$PUSHED" == false ]]; then
+            DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:latest" --format '{{.Manifest.Digest}}')
+          fi
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
