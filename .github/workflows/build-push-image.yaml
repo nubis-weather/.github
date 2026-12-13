@@ -1,4 +1,4 @@
-name: Service image
+name: Build and push image
 
 on:
   workflow_call:
@@ -18,10 +18,10 @@ on:
     outputs:
       digest:
         description: Published image index digest
-        value: ${{ jobs.image.outputs.digest }}
+        value: ${{ jobs.build-push.outputs.digest }}
 
 jobs:
-  image:
+  build-push:
     runs-on: ubuntu-latest
     concurrency:
       group: publish-image-${{ github.repository }}

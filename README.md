@@ -4,9 +4,9 @@ The [organization profile](profile/README.md) describes the demo and its reposit
 
 | Reusable workflow | What it does | Outputs | Permissions on the calling job |
 |---|---|---|---|
-| [`image.yaml`](.github/workflows/image.yaml) | Publishes a multi-platform image tagged `main` and `main-<full commit SHA>`. Uses the Dockerfile’s last commit time for the build timestamp. Passes the commit SHA as the `REVISION` build arg. | `digest`: published image index digest | `contents: read`, `packages: write` |
-| [`chart.yaml`](.github/workflows/chart.yaml) | Packages one Helm chart and pushes it to GHCR at the requested version. | `digest`: chart manifest digest | `contents: read`, `packages: write` |
-| [`artifact.yaml`](.github/workflows/artifact.yaml) | Compares a directory with the `latest` Flux OCI artifact and pushes only if it changed or is new. | `pushed`: `'true'` or `'false'`; `digest`: new or unchanged artifact digest | `contents: read`, `packages: write` |
+| [`build-push-image.yaml`](.github/workflows/build-push-image.yaml) | Publishes a multi-platform image tagged `main` and `main-<full commit SHA>`. Uses the Dockerfile’s last commit time for the build timestamp. Passes the commit SHA as the `REVISION` build arg. | `digest`: published image index digest | `contents: read`, `packages: write` |
+| [`package-push-chart.yaml`](.github/workflows/package-push-chart.yaml) | Packages one Helm chart and pushes it to GHCR at the requested version. | `digest`: chart manifest digest | `contents: read`, `packages: write` |
+| [`push-artifact.yaml`](.github/workflows/push-artifact.yaml) | Compares a directory with the `latest` Flux OCI artifact and pushes only if it changed or is new. | `pushed`: `'true'` or `'false'`; `digest`: new or unchanged artifact digest | `contents: read`, `packages: write` |
 | [`validate.yaml`](.github/workflows/validate.yaml) | Lints Actions workflows, builds images without pushing, validates Helm charts, or validates every Kubernetes manifest and kustomize overlay in the repository. | None | `contents: read` |
 
 Grant `id-token: write` and `packages: write` to the caller’s **sign** job. It logs in to GHCR independently using its own job token.
@@ -30,7 +30,7 @@ on: pull_request
 
 jobs:
   image:
-    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v1.0.0
+    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v2.0.0
     permissions:
       contents: read
     with:
@@ -47,7 +47,7 @@ on:
 
 jobs:
   image:
-    uses: nubis-weather/.github/.github/workflows/image.yaml@<release commit SHA> # v1.0.0
+    uses: nubis-weather/.github/.github/workflows/build-push-image.yaml@<release commit SHA> # v2.0.0
     permissions:
       contents: read
       packages: write
@@ -99,7 +99,7 @@ jobs:
 
   chart:
     needs: version
-    uses: nubis-weather/.github/.github/workflows/chart.yaml@<release commit SHA> # v1.0.0
+    uses: nubis-weather/.github/.github/workflows/package-push-chart.yaml@<release commit SHA> # v2.0.0
     permissions:
       contents: read
       packages: write
@@ -141,7 +141,7 @@ on:
 
 jobs:
   artifact:
-    uses: nubis-weather/.github/.github/workflows/artifact.yaml@<release commit SHA> # v1.0.0
+    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v2.0.0
     permissions:
       contents: read
       packages: write
@@ -185,7 +185,7 @@ on: pull_request
 
 jobs:
   manifests:
-    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v1.0.0
+    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v2.0.0
     permissions:
       contents: read
     with:

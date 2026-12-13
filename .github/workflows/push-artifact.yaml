@@ -1,4 +1,4 @@
-name: Publish Flux artifact
+name: Push artifact
 
 on:
   workflow_call:
@@ -12,13 +12,13 @@ on:
     outputs:
       pushed:
         description: Whether a new artifact was pushed
-        value: ${{ jobs.artifact.outputs.pushed }}
+        value: ${{ jobs.push.outputs.pushed }}
       digest:
         description: Digest of the new or unchanged artifact
-        value: ${{ jobs.artifact.outputs.digest }}
+        value: ${{ jobs.push.outputs.digest }}
 
 jobs:
-  artifact:
+  push:
     runs-on: ubuntu-latest
     concurrency:
       group: publish-artifact-${{ github.repository }}
