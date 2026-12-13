@@ -68,7 +68,7 @@ jobs:
       - uses: fluxcd/flux-schema/actions/setup@e7bbf7df6b65276c0b208162ff4d6d6c2ca57eb5 # v0.18.1
         if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
         with:
-          version: v0.18.0
+          version: v0.18.1
       - name: Validate manifests
         if: inputs.kind == 'chart' || inputs.kind == 'kustomize'
         shell: bash
