@@ -10,15 +10,11 @@ on:
         type: string
         required: true
       tag:
-        description: The tag to compare with and push to, for example dev
+        description: The tag to push to, unique to the commit, for example main-<commit SHA> or vX.Y.Z
         type: string
         required: true
-      tags:
-        description: Tags to point at the artifact as well, one per line
-        type: string
-        default: ''
-      seed-tags:
-        description: Tags to point at the artifact only when they do not exist yet, one per line
+      diff-tag:
+        description: The tag to compare with, for example dev; when the directory matches it, nothing is pushed
         type: string
         default: ''
     outputs:
@@ -32,15 +28,12 @@ on:
 jobs:
   push:
     runs-on: ubuntu-latest
-    concurrency:
-      group: publish-artifact-${{ github.repository }}
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
     outputs:
       pushed: ${{ steps.push.outputs.pushed }}
-      digest: ${{ steps.resolve.outputs.digest }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,39 +46,39 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: controlplaneio-fluxcd/distribution/actions/push@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+      - name: Push the artifact unless it is unchanged
         id: push
-        with:
-          path: ${{ inputs.path }}
-          repository: ${{ inputs.repository }}
-          diff-tag: ${{ inputs.tag }}
-          tags: ${{ inputs.tags }}
-      - name: Resolve artifact digest
-        id: resolve
         env:
+          ARTIFACT_PATH: ${{ inputs.path }}
           REPOSITORY: ${{ inputs.repository }}
           TAG: ${{ inputs.tag }}
-          PUSHED: ${{ steps.push.outputs.pushed }}
-          DIGEST: ${{ steps.push.outputs.digest }}
+          DIFF_TAG: ${{ inputs.diff-tag }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.ref }}@sha1:${{ github.sha }}
         run: |
-          if [[ "$PUSHED" == false ]]; then
-            DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:$TAG" --format '{{.Manifest.Digest}}')
+          digest_of() {
+            docker buildx imagetools inspect "$REPOSITORY:$1" --format '{{.Manifest.Digest}}' 2>/dev/null
+          }
+          unchanged() {
+            flux diff artifact "oci://$REPOSITORY:$1" --path="$ARTIFACT_PATH" > /dev/null 2>&1
+          }
+          pushed=false
+          if DIGEST=$(digest_of "$TAG"); then
+            # A rerun finds the tag of its own commit.
+            if ! unchanged "$TAG"; then
+              echo "$REPOSITORY:$TAG exists with other content; refusing to overwrite it" >&2
+              exit 1
+            fi
+          elif [[ -n "$DIFF_TAG" ]] && unchanged "$DIFF_TAG"; then
+            DIGEST=$(digest_of "$DIFF_TAG")
+          else
+            DIGEST=$(flux push artifact "oci://$REPOSITORY:$TAG" \
+              --path="$ARTIFACT_PATH" \
+              --source="$SOURCE" \
+              --revision="$REVISION" \
+              --output json | jq -r .digest)
+            pushed=true
           fi
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "pushed=$pushed" >> "$GITHUB_OUTPUT"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-      - name: Seed missing tags
-        if: inputs.seed-tags != ''
-        env:
-          REPOSITORY: ${{ inputs.repository }}
-          DIGEST: ${{ steps.resolve.outputs.digest }}
-          SEED_TAGS: ${{ inputs.seed-tags }}
-        run: |
-          while read -r tag; do
-            [[ -n "$tag" ]] || continue
-            existing=$(flux list artifacts "oci://$REPOSITORY" --filter-regex "^${tag}\$")
-            if grep -q ":${tag}[[:space:]]" <<< "$existing"; then
-              echo "$REPOSITORY:$tag exists"
-              continue
-            fi
-            flux tag artifact "oci://$REPOSITORY@$DIGEST" --tag "$tag"
-          done <<< "$SEED_TAGS"

@@ -21,7 +21,7 @@ jobs:
   package-push:
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-chart-${{ github.repository }}
+      group: publish-chart-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: read

@@ -1,0 +1,82 @@
+name: Tag artifact
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        type: string
+        required: true
+      digest:
+        description: The digest to tag; the calling workflow must have signed it
+        type: string
+        required: true
+      tags:
+        description: Tags to point at the digest, one per line, for example dev
+        type: string
+        default: ''
+      seed-tags:
+        description: Tags to point at the digest only when they do not exist yet, one per line
+        type: string
+        default: ''
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+        with:
+          version: v2.10.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify the signature of the calling workflow
+        env:
+          REF: ${{ inputs.repository }}@${{ inputs.digest }}
+        run: |
+          [[ "${REF#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+            "$REF" > /dev/null
+      - name: Move the tags
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          DIGEST: ${{ inputs.digest }}
+          TAGS: ${{ inputs.tags }}
+          SEED_TAGS: ${{ inputs.seed-tags }}
+        run: |
+          digest_of() {
+            docker buildx imagetools inspect "$REPOSITORY:$1" --format '{{.Manifest.Digest}}' 2>/dev/null
+          }
+          {
+            echo "### $REPOSITORY"
+            echo
+            echo "| Tag | Before | After |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          move() {
+            local before
+            before=$(digest_of "$1" || echo none)
+            if [[ "$before" != "$DIGEST" ]]; then
+              flux tag artifact "oci://$REPOSITORY@$DIGEST" --tag "$1"
+            fi
+            echo "| \`$1\` | \`$before\` | \`$DIGEST\` |" >> "$GITHUB_STEP_SUMMARY"
+          }
+          while read -r tag; do
+            [[ -n "$tag" ]] || continue
+            move "$tag"
+          done <<< "$TAGS"
+          while read -r tag; do
+            [[ -n "$tag" ]] || continue
+            if digest_of "$tag" > /dev/null; then
+              echo "$REPOSITORY:$tag exists"
+            else
+              move "$tag"
+            fi
+          done <<< "$SEED_TAGS"

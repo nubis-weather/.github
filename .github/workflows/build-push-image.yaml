@@ -28,7 +28,7 @@ jobs:
   build-push:
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-image-${{ github.repository }}
+      group: publish-image-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
     permissions:
       contents: read
