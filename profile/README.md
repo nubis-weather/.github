@@ -6,7 +6,7 @@ Nubis Weather is a fictive weather company. This is a demo organization for Flux
 
 - A merge to a service’s `main` publishes a signed container image; dev follows its new digest automatically.
 - `k8s-apps` and `k8s-fleet` publish signed OCI artifacts for Flux to verify and reconcile.
-- Three clusters run the application: dev, staging and production. A merge to `k8s-apps` or `k8s-fleet` reaches dev; staging and production take the same signed artifact only when it is promoted.
+- Three clusters run the application: dev, staging and production. A merge to `k8s-apps` or `k8s-fleet` reaches dev; staging takes the same signed artifact when it is promoted, and production changes only with a version tag.
 
 ## Repositories
 

@@ -13,6 +13,10 @@ on:
         description: The tag to compare with and push to, for example dev
         type: string
         required: true
+      tags:
+        description: Tags to point at the artifact as well, one per line
+        type: string
+        default: ''
       seed-tags:
         description: Tags to point at the artifact only when they do not exist yet, one per line
         type: string
@@ -55,6 +59,7 @@ jobs:
           path: ${{ inputs.path }}
           repository: ${{ inputs.repository }}
           diff-tag: ${{ inputs.tag }}
+          tags: ${{ inputs.tags }}
       - name: Resolve artifact digest
         id: resolve
         env:
