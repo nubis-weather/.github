@@ -6,7 +6,8 @@ The [organization profile](profile/README.md) describes the demo and its reposit
 |---|---|---|---|
 | [`build-push-image.yaml`](.github/workflows/build-push-image.yaml) | Publishes a multi-platform image tagged `main` and `main-<full commit SHA>`. Uses the Dockerfile’s last commit time for the build timestamp. Passes the commit SHA as the `REVISION` build arg. | `digest`: published image index digest | `contents: read`, `packages: write` |
 | [`package-push-chart.yaml`](.github/workflows/package-push-chart.yaml) | Packages one Helm chart and pushes it to GHCR at the requested version. | `digest`: chart manifest digest | `contents: read`, `packages: write` |
-| [`push-artifact.yaml`](.github/workflows/push-artifact.yaml) | Compares a directory with the `latest` Flux OCI artifact and pushes only if it changed or is new. | `pushed`: `'true'` or `'false'`; `digest`: new or unchanged artifact digest | `contents: read`, `packages: write` |
+| [`push-artifact.yaml`](.github/workflows/push-artifact.yaml) | Compares a directory with the artifact at `tag` and pushes to that tag only if it changed or is new. Points each `seed-tags` tag at the artifact when that tag does not exist yet. | `pushed`: `'true'` or `'false'`; `digest`: new or unchanged artifact digest | `contents: read`, `packages: write` |
+| [`promote-artifact.yaml`](.github/workflows/promote-artifact.yaml) | Verifies the cosign signature of the artifact at `from`, then points `to` at the same digest. Runs in the caller's GitHub Environment named `to`. | `digest`: the promoted digest | `contents: read`, `packages: write` |
 | [`validate.yaml`](.github/workflows/validate.yaml) | Lints Actions workflows, builds images without pushing, validates Helm charts, or validates every Kubernetes manifest and kustomize overlay in the repository. | None | `contents: read` |
 
 Grant `id-token: write` and `packages: write` to the caller’s **sign** job. It logs in to GHCR independently using its own job token.
@@ -19,7 +20,8 @@ This repository is released on `vX.Y.Z` tags; replace `<release commit SHA>` in 
 
 - **Image:** `image` is the untagged image name (empty defaults to `ghcr.io/${{ github.repository }}`). `context` is the build context (default `.`); `dockerfile` is relative to the repository root (default `Dockerfile`). `platforms` defaults to `linux/amd64,linux/arm64`.
 - **Chart:** `path` is the chart directory. `version` must be numeric `MAJOR.MINOR.PATCH`, without `v`. Both are required. Versions are immutable. `registry` defaults to `oci://ghcr.io/${{ github.repository_owner }}/charts`; Helm appends the chart name.
-- **Artifact:** `path` is the directory to package using Flux’s default exclusions. `repository` is the lowercase OCI repository, without `oci://`, tag or digest. Both are required.
+- **Artifact:** `path` is the directory to package using Flux’s default exclusions. `repository` is the lowercase OCI repository, without `oci://`, tag or digest. `tag` is the environment tag that every push moves, for example `dev`. All three are required. `seed-tags`, one per line, are the tags of the later environments, for example `staging` and `production`: they are created from the first push so that every cluster has a tag to follow, and never moved afterwards.
+- **Promote:** `repository`, `from` and `to` are required. `digest`, when set, must be the digest `from` points at, so a promotion fails instead of taking a newer artifact than the one that was checked. `signer` is the caller's workflow file that signs on `main` (default `push.yaml`); the signature must name it.
 - **Validate:** `kind` is required. `actions` runs actionlint v1.7.12 over the repository’s workflows. `image` builds for `linux/amd64,linux/arm64` without pushing and accepts the same `context` and `dockerfile` inputs as the publisher. `chart` runs `helm lint` and validates `helm template --include-crds` output against the `ecosystem` schema set; it requires `paths`, one chart directory per line, and optional `values` is a single values file relative to the repository root, passed to both lint and template for each directory. `manifests` runs the Flux Schema validate action over the whole repository: it finds every kustomize overlay and standalone manifest, renders the overlays and validates everything; it takes no `paths`.
 
 ## Service: check the image on pull requests
@@ -30,7 +32,7 @@ on: pull_request
 
 jobs:
   image:
-    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v2.0.0
+    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v3.0.0
     permissions:
       contents: read
     with:
@@ -47,7 +49,7 @@ on:
 
 jobs:
   image:
-    uses: nubis-weather/.github/.github/workflows/build-push-image.yaml@<release commit SHA> # v2.0.0
+    uses: nubis-weather/.github/.github/workflows/build-push-image.yaml@<release commit SHA> # v3.0.0
     permissions:
       contents: read
       packages: write
@@ -99,7 +101,7 @@ jobs:
 
   chart:
     needs: version
-    uses: nubis-weather/.github/.github/workflows/package-push-chart.yaml@<release commit SHA> # v2.0.0
+    uses: nubis-weather/.github/.github/workflows/package-push-chart.yaml@<release commit SHA> # v3.0.0
     permissions:
       contents: read
       packages: write
@@ -129,9 +131,9 @@ jobs:
         run: cosign sign --yes "$CHART@$DIGEST"
 ```
 
-## k8s-apps: publish changes and verify or sign the artifact
+## k8s-apps and k8s-fleet: publish to dev and verify or sign the artifact
 
-The sign job also runs for an unchanged artifact so a rerun after a signing failure can still sign the digest.
+Every push to `main` moves the `dev` tag. The first push also creates `staging` and `production`, which only the promote workflow moves after that. The sign job also runs for an unchanged artifact so a rerun after a signing failure can still sign the digest.
 
 ```yaml
 name: Push artifact
@@ -141,13 +143,17 @@ on:
 
 jobs:
   artifact:
-    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v2.0.0
+    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v3.0.0
     permissions:
       contents: read
       packages: write
     with:
-      path: components/nubis
-      repository: ghcr.io/${{ github.repository }}/nubis
+      path: apps
+      repository: ghcr.io/${{ github.repository }}
+      tag: dev
+      seed-tags: |
+        staging
+        production
 
   sign:
     needs: artifact
@@ -166,7 +172,7 @@ jobs:
           password: ${{ github.token }}
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - env:
-          REPOSITORY: ghcr.io/${{ github.repository }}/nubis
+          REPOSITORY: ghcr.io/${{ github.repository }}
           DIGEST: ${{ needs.artifact.outputs.digest }}
         run: |
           if ! cosign verify \
@@ -177,6 +183,36 @@ jobs:
           fi
 ```
 
+## k8s-apps and k8s-fleet: promote to staging or production
+
+Staging takes what dev runs and production takes what staging runs. The caller's repository has a GitHub Environment named after each target; the `production` environment requires a reviewer.
+
+```yaml
+name: Promote
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [staging, production]
+      digest:
+        description: The digest checked in the previous environment (optional)
+        type: string
+        default: ''
+
+jobs:
+  artifact:
+    uses: nubis-weather/.github/.github/workflows/promote-artifact.yaml@<release commit SHA> # v3.0.0
+    permissions:
+      contents: read
+      packages: write
+    with:
+      repository: ghcr.io/${{ github.repository }}
+      from: ${{ inputs.environment == 'staging' && 'dev' || 'staging' }}
+      to: ${{ inputs.environment }}
+      digest: ${{ inputs.digest }}
+```
+
 ## k8s-apps: validate manifests on pull requests
 
 ```yaml
@@ -185,7 +221,7 @@ on: pull_request
 
 jobs:
   manifests:
-    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v2.0.0
+    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v3.0.0
     permissions:
       contents: read
     with:

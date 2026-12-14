@@ -1,0 +1,94 @@
+name: Promote artifact
+
+on:
+  workflow_call:
+    inputs:
+      repository:
+        type: string
+        required: true
+      from:
+        description: The tag of the environment that ran the artifact, for example dev
+        type: string
+        required: true
+      to:
+        description: The tag of the environment to promote to, for example staging
+        type: string
+        required: true
+      digest:
+        description: The digest to promote; it must be the one the from tag points at
+        type: string
+        default: ''
+      signer:
+        description: The caller's workflow file that signed the artifact on main
+        type: string
+        default: push.yaml
+    outputs:
+      digest:
+        description: Digest the to tag points at
+        value: ${{ jobs.promote.outputs.digest }}
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.to }}
+    concurrency:
+      group: promote-artifact-${{ github.repository }}-${{ inputs.to }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+        with:
+          version: v2.10.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Resolve the digest of the from tag
+        id: resolve
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          FROM: ${{ inputs.from }}
+          WANT: ${{ inputs.digest }}
+        run: |
+          DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:$FROM" --format '{{.Manifest.Digest}}')
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if [[ -n "$WANT" && "$WANT" != "$DIGEST" ]]; then
+            echo "$REPOSITORY:$FROM is $DIGEST, not $WANT" >&2
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Verify the signature
+        env:
+          REF: ${{ inputs.repository }}@${{ steps.resolve.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/${{ inputs.signer }}@refs/heads/main
+        run: |
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "$IDENTITY" \
+            "$REF" > /dev/null
+      - name: Move the tag
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
+          DIGEST: ${{ steps.resolve.outputs.digest }}
+        run: |
+          PREVIOUS=$(docker buildx imagetools inspect "$REPOSITORY:$TO" --format '{{.Manifest.Digest}}' 2>/dev/null || echo none)
+          flux tag artifact "oci://$REPOSITORY@$DIGEST" --tag "$TO"
+          REVISION=$(docker buildx imagetools inspect "$REPOSITORY@$DIGEST" --raw | jq -r '.annotations["org.opencontainers.image.revision"] // "unknown"')
+          {
+            echo "### $REPOSITORY:$TO"
+            echo
+            echo "| | Digest |"
+            echo "|---|---|"
+            echo "| Before | \`$PREVIOUS\` |"
+            echo "| After ($FROM) | \`$DIGEST\` |"
+            echo
+            echo "Source revision: \`$REVISION\`"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -9,6 +9,14 @@ on:
       repository:
         type: string
         required: true
+      tag:
+        description: The tag to compare with and push to, for example dev
+        type: string
+        required: true
+      seed-tags:
+        description: Tags to point at the artifact only when they do not exist yet, one per line
+        type: string
+        default: ''
     outputs:
       pushed:
         description: Whether a new artifact was pushed
@@ -46,16 +54,33 @@ jobs:
         with:
           path: ${{ inputs.path }}
           repository: ${{ inputs.repository }}
-          diff-tag: latest
+          diff-tag: ${{ inputs.tag }}
       - name: Resolve artifact digest
         id: resolve
         env:
           REPOSITORY: ${{ inputs.repository }}
+          TAG: ${{ inputs.tag }}
           PUSHED: ${{ steps.push.outputs.pushed }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           if [[ "$PUSHED" == false ]]; then
-            DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:latest" --format '{{.Manifest.Digest}}')
+            DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:$TAG" --format '{{.Manifest.Digest}}')
           fi
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Seed missing tags
+        if: inputs.seed-tags != ''
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          DIGEST: ${{ steps.resolve.outputs.digest }}
+          SEED_TAGS: ${{ inputs.seed-tags }}
+        run: |
+          while read -r tag; do
+            [[ -n "$tag" ]] || continue
+            existing=$(flux list artifacts "oci://$REPOSITORY" --filter-regex "^${tag}\$")
+            if grep -q ":${tag}[[:space:]]" <<< "$existing"; then
+              echo "$REPOSITORY:$tag exists"
+              continue
+            fi
+            flux tag artifact "oci://$REPOSITORY@$DIGEST" --tag "$tag"
+          done <<< "$SEED_TAGS"
