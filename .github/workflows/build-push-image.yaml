@@ -15,6 +15,10 @@ on:
       platforms:
         type: string
         default: linux/amd64,linux/arm64
+      version:
+        description: Release version X.Y.Z to publish as the only tag; empty publishes main and main-<commit SHA>
+        type: string
+        default: ''
     outputs:
       digest:
         description: Published image index digest
@@ -50,6 +54,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - name: Refuse to overwrite a released version
+        if: inputs.version != ''
+        env:
+          IMAGE: ${{ inputs.image || format('ghcr.io/{0}', github.repository) }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a version like 1.2.3, got $VERSION" >&2
+            exit 1
+          fi
+          if out=$(docker buildx imagetools inspect "$IMAGE:$VERSION" 2>&1); then
+            echo "$IMAGE:$VERSION exists: versions are immutable" >&2
+            exit 1
+          fi
+          if ! grep -q "not found" <<< "$out"; then
+            echo "$out" >&2
+            exit 1
+          fi
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         env:
@@ -57,8 +79,9 @@ jobs:
         with:
           images: ${{ inputs.image || format('ghcr.io/{0}', github.repository) }}
           tags: |
-            type=raw,value=main
-            type=sha,prefix=main-,format=long
+            type=raw,value=main,enable=${{ inputs.version == '' }}
+            type=sha,prefix=main-,format=long,enable=${{ inputs.version == '' }}
+            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
           flavor: latest=false
           labels: org.opencontainers.image.revision=${{ github.sha }}
           annotations: org.opencontainers.image.revision=${{ github.sha }}

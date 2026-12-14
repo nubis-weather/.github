@@ -4,7 +4,7 @@ The [organization profile](profile/README.md) describes the demo and its reposit
 
 | Reusable workflow | What it does | Outputs | Permissions on the calling job |
 |---|---|---|---|
-| [`build-push-image.yaml`](.github/workflows/build-push-image.yaml) | Publishes a multi-platform image tagged `main` and `main-<full commit SHA>`. Uses the Dockerfile’s last commit time for the build timestamp. Passes the commit SHA as the `REVISION` build arg. | `digest`: published image index digest | `contents: read`, `packages: write` |
+| [`build-push-image.yaml`](.github/workflows/build-push-image.yaml) | Publishes a multi-platform image tagged `main` and `main-<full commit SHA>`, or, given a `version`, tagged `X.Y.Z` only, refusing a version that is already published. Uses the Dockerfile’s last commit time for the build timestamp. Passes the commit SHA as the `REVISION` build arg. | `digest`: published image index digest | `contents: read`, `packages: write` |
 | [`package-push-chart.yaml`](.github/workflows/package-push-chart.yaml) | Packages one Helm chart and pushes it to GHCR at the requested version. | `digest`: chart manifest digest | `contents: read`, `packages: write` |
 | [`push-artifact.yaml`](.github/workflows/push-artifact.yaml) | Compares a directory with the artifact at `tag` and pushes to that tag only if it changed or is new. Points each `tags` tag at the artifact as well, and each `seed-tags` tag when that tag does not exist yet. | `pushed`: `'true'` or `'false'`; `digest`: new or unchanged artifact digest | `contents: read`, `packages: write` |
 | [`promote-artifact.yaml`](.github/workflows/promote-artifact.yaml) | Verifies the cosign signature of the artifact at `from`, then points `to` at the same digest. Runs in the caller's GitHub Environment named `to`. | `digest`: the promoted digest | `contents: read`, `packages: write` |
@@ -18,7 +18,7 @@ This repository is released on `vX.Y.Z` tags; replace `<release commit SHA>` in 
 
 ## Inputs
 
-- **Image:** `image` is the untagged image name (empty defaults to `ghcr.io/${{ github.repository }}`). `context` is the build context (default `.`); `dockerfile` is relative to the repository root (default `Dockerfile`). `platforms` defaults to `linux/amd64,linux/arm64`.
+- **Image:** `image` is the untagged image name (empty defaults to `ghcr.io/${{ github.repository }}`). `context` is the build context (default `.`); `dockerfile` is relative to the repository root (default `Dockerfile`). `platforms` defaults to `linux/amd64,linux/arm64`. `version`, `MAJOR.MINOR.PATCH` without `v`, publishes a release instead of `main`.
 - **Chart:** `path` is the chart directory. `version` must be numeric `MAJOR.MINOR.PATCH`, without `v`. Both are required. Versions are immutable. `registry` defaults to `oci://ghcr.io/${{ github.repository_owner }}/charts`; Helm appends the chart name.
 - **Artifact:** `path` is the directory to package using Flux’s default exclusions. `repository` is the lowercase OCI repository, without `oci://`, tag or digest. `tag` is the tag to compare with and push to, for example `dev`, or `vX.Y.Z` for a release. All three are required. `tags`, one per line, are moved to the artifact as well, for example `production` on a release. `seed-tags`, one per line, are created from the first push when they do not exist, so that a later environment has a tag to follow, and never moved afterwards.
 - **Promote:** `repository`, `from` and `to` are required. `digest`, when set, must be the digest `from` points at, so a promotion fails instead of taking a newer artifact than the one that was checked. `signer` is the caller's workflow file that signs on `main` (default `push.yaml`); the signature must name it.
@@ -32,7 +32,7 @@ on: pull_request
 
 jobs:
   image:
-    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
     with:
@@ -49,7 +49,7 @@ on:
 
 jobs:
   image:
-    uses: nubis-weather/.github/.github/workflows/build-push-image.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/build-push-image.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
       packages: write
@@ -59,6 +59,65 @@ jobs:
     concurrency:
       group: sign-image-${{ github.repository }}
       cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+```
+
+## Service: release a version on a tag
+
+A `vX.Y.Z` tag publishes `ghcr.io/nubis-weather/<service>:X.Y.Z`, signed by `release.yaml` on that tag. The tag must match `APP_VERSION` in the Dockerfile, and a version is published once: the workflow fails if the tag already exists in the registry.
+
+```yaml
+name: Release image
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          app_version=$(sed -n 's/^ARG APP_VERSION=//p' Dockerfile)
+          if [[ "$version" != "$app_version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match APP_VERSION=$app_version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: version
+    uses: nubis-weather/.github/.github/workflows/build-push-image.yaml@<release commit SHA> # v3.2.0
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  sign:
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -101,7 +160,7 @@ jobs:
 
   chart:
     needs: version
-    uses: nubis-weather/.github/.github/workflows/package-push-chart.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/package-push-chart.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
       packages: write
@@ -143,7 +202,7 @@ on:
 
 jobs:
   artifact:
-    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
       packages: write
@@ -197,7 +256,7 @@ on:
 
 jobs:
   artifact:
-    uses: nubis-weather/.github/.github/workflows/promote-artifact.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/promote-artifact.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
       packages: write
@@ -220,7 +279,7 @@ on:
 
 jobs:
   artifact:
-    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/push-artifact.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
       packages: write
@@ -257,7 +316,7 @@ on: pull_request
 
 jobs:
   manifests:
-    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v3.1.0
+    uses: nubis-weather/.github/.github/workflows/validate.yaml@<release commit SHA> # v3.2.0
     permissions:
       contents: read
     with:
