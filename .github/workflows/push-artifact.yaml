@@ -10,7 +10,7 @@ on:
         type: string
         required: true
       tag:
-        description: The tag to push to, unique to the commit, for example main-<commit SHA> or vX.Y.Z
+        description: The tag to push to, unique to the commit, for example main-<commit SHA>
         type: string
         required: true
       diff-tag:
@@ -37,7 +37,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Given as a commit, or origin/main is set to it instead of the head of main.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      # First attempts run in the order of the commits, in the caller's
+      # group. A re-run of an older run would publish content main moved past.
+      - name: Check that main has no later change
+        if: github.run_attempt > 1
+        env:
+          COMMIT: ${{ github.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main ||
+            ! git diff --quiet "$COMMIT" origin/main -- ':(top)' ':(top,exclude)promotions' ':(top,exclude).github'; then
+            echo "$COMMIT is not on main, or main has a later change to package" >&2
+            exit 1
+          fi
       - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
         with:
           version: v2.10.2
@@ -55,29 +70,51 @@ jobs:
           DIFF_TAG: ${{ inputs.diff-tag }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
           REVISION: ${{ github.ref }}@sha1:${{ github.sha }}
+          # A merged pin or a workflow change is not new content.
+          IGNORED: /promotions/,/.github/
         run: |
           digest_of() {
-            docker buildx imagetools inspect "$REPOSITORY:$1" --format '{{.Manifest.Digest}}' 2>/dev/null
+            if docker buildx imagetools inspect "$REPOSITORY:$1" --format '{{.Manifest.Digest}}' 2> "$RUNNER_TEMP/inspect.log"; then
+              return
+            fi
+            if ! grep -qF "$REPOSITORY:$1: not found" "$RUNNER_TEMP/inspect.log"; then
+              cat "$RUNNER_TEMP/inspect.log" >&2
+              exit 1
+            fi
+            echo none
           }
           unchanged() {
-            flux diff artifact "oci://$REPOSITORY:$1" --path="$ARTIFACT_PATH" > /dev/null 2>&1
+            if flux diff artifact "oci://$REPOSITORY@$1" --path="$ARTIFACT_PATH" --add-ignore-paths="$IGNORED" > /dev/null 2> "$RUNNER_TEMP/diff.log"; then
+              return 0
+            fi
+            # flux exits 1 for a difference and for an error alike.
+            if ! grep -qF "the remote artifact contents differs from the local one" "$RUNNER_TEMP/diff.log"; then
+              cat "$RUNNER_TEMP/diff.log" >&2
+              exit 1
+            fi
+            return 1
           }
           pushed=false
-          if DIGEST=$(digest_of "$TAG"); then
+          DIGEST=$(digest_of "$TAG")
+          if [[ "$DIGEST" != none ]]; then
             # A rerun finds the tag of its own commit.
-            if ! unchanged "$TAG"; then
+            if ! unchanged "$DIGEST"; then
               echo "$REPOSITORY:$TAG exists with other content; refusing to overwrite it" >&2
               exit 1
             fi
-          elif [[ -n "$DIFF_TAG" ]] && unchanged "$DIFF_TAG"; then
-            DIGEST=$(digest_of "$DIFF_TAG")
           else
-            DIGEST=$(flux push artifact "oci://$REPOSITORY:$TAG" \
-              --path="$ARTIFACT_PATH" \
-              --source="$SOURCE" \
-              --revision="$REVISION" \
-              --output json | jq -r .digest)
-            pushed=true
+            if [[ -n "$DIFF_TAG" ]]; then
+              DIGEST=$(digest_of "$DIFF_TAG")
+            fi
+            if [[ "$DIGEST" == none ]] || ! unchanged "$DIGEST"; then
+              DIGEST=$(flux push artifact "oci://$REPOSITORY:$TAG" \
+                --path="$ARTIFACT_PATH" \
+                --add-ignore-paths="$IGNORED" \
+                --source="$SOURCE" \
+                --revision="$REVISION" \
+                --output json | jq -r .digest)
+              pushed=true
+            fi
           fi
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "pushed=$pushed" >> "$GITHUB_OUTPUT"

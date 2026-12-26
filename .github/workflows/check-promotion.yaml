@@ -1,0 +1,185 @@
+name: Check promotion
+
+on:
+  workflow_call:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    concurrency:
+      # The comment on a pull request is written by its newest run.
+      group: check-promotion-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      packages: read
+      pull-requests: write
+    steps:
+      - name: Check the event
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|push) ;;
+            *) echo "Cannot check a promotion on $GITHUB_EVENT_NAME" >&2; exit 1 ;;
+          esac
+      # The merge commit of the pull request, with its parents: the first one is main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Read the pin
+        id: pin
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          REPOSITORY: ghcr.io/${{ github.repository }}
+        run: |
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          mapfile -d '' -t changed < "$RUNNER_TEMP/changed"
+          promotion=false
+          for file in "${changed[@]}"; do
+            if [[ "$file" == promotions/* ]]; then
+              promotion=true
+            fi
+          done
+          if [[ "$promotion" == false ]]; then
+            echo "No file under promotions/ changed"
+            exit 0
+          fi
+          if [[ "${#changed[@]}" -ne 1 ]]; then
+            echo "A promotion changes one file and nothing else; this pull request changes ${#changed[@]}" >&2
+            exit 1
+          fi
+          case "${changed[0]}" in
+            promotions/staging.yaml) environment=staging signer=push-dev.yaml ;;
+            promotions/production.yaml) environment=production signer=promote-staging.yaml ;;
+            *) echo "${changed[0]} is not the pin of an environment" >&2; exit 1 ;;
+          esac
+          pin="promotions/$environment.yaml"
+          if ! git cat-file -e "HEAD:$pin" 2>/dev/null; then
+            echo "$pin cannot be deleted" >&2
+            exit 1
+          fi
+          content=$(git show "HEAD:$pin")
+          if [[ ! "$content" =~ ^artifact:\ "$REPOSITORY"@(sha256:[0-9a-f]{64})$ ]]; then
+            echo "$pin must be the one line 'artifact: $REPOSITORY@sha256:<64 hex>'" >&2
+            exit 1
+          fi
+          digest="${BASH_REMATCH[1]}"
+          pinned=''
+          if git cat-file -e "HEAD^1:$pin" 2>/dev/null; then
+            pinned=$(git show "HEAD^1:$pin")
+            pinned="${pinned##*@}"
+          fi
+          {
+            echo "environment=$environment"
+            echo "signer=$signer"
+            echo "digest=$digest"
+            echo "pinned=$pinned"
+          } >> "$GITHUB_OUTPUT"
+      - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+        if: steps.pin.outputs.environment != ''
+        with:
+          version: v2.10.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.pin.outputs.environment != ''
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.pin.outputs.environment != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify the signature
+        if: steps.pin.outputs.environment != ''
+        env:
+          REF: ghcr.io/${{ github.repository }}@${{ steps.pin.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/${{ steps.pin.outputs.signer }}@refs/heads/main
+        run: |
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "$IDENTITY" \
+            "$REF" > /dev/null
+      - name: Compare with the pinned artifact
+        if: steps.pin.outputs.environment != ''
+        shell: bash
+        env:
+          REPOSITORY: ghcr.io/${{ github.repository }}
+          ENVIRONMENT: ${{ steps.pin.outputs.environment }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+          PINNED: ${{ steps.pin.outputs.pinned }}
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/promotion.XXXXXXXX")
+          comment="$RUNNER_TEMP/comment.md"
+          {
+            echo "<!-- check-promotion -->"
+            echo "### Changes to $ENVIRONMENT"
+            echo
+          } > "$comment"
+          if [[ -z "$PINNED" ]]; then
+            echo "First promotion to $ENVIRONMENT, to \`$DIGEST\`: there is no pinned artifact to compare with." >> "$comment"
+          else
+            mkdir "$dir/pinned" "$dir/proposed"
+            flux pull artifact "oci://$REPOSITORY@$PINNED" --output "$dir/pinned"
+            flux pull artifact "oci://$REPOSITORY@$DIGEST" --output "$dir/proposed"
+            cd "$dir"
+            status=0
+            git diff --no-index pinned proposed > diff.txt || status=$?
+            # 1 means that they differ, more is a failure.
+            if [[ "$status" -gt 1 ]]; then
+              exit "$status"
+            fi
+            {
+              echo "From \`$PINNED\`"
+              echo "to \`$DIGEST\`."
+              echo
+            } >> "$comment"
+            if [[ "$status" -eq 0 ]]; then
+              echo "The two artifacts have the same content." >> "$comment"
+            else
+              # GitHub refuses a comment over 65536 characters.
+              size=$(wc -c < diff.txt)
+              if [[ "$size" -gt 60000 ]]; then
+                head -c 60000 diff.txt | sed '$d' > shown.txt
+              else
+                cp diff.txt shown.txt
+              fi
+              # The fence must be longer than any in the diff.
+              fence='```'
+              while grep -qF "$fence" shown.txt; do
+                fence+='`'
+              done
+              {
+                echo "${fence}diff"
+                cat shown.txt
+                echo "$fence"
+              } >> "$comment"
+              if [[ "$size" -gt 60000 ]]; then
+                {
+                  echo
+                  echo "Cut to fit: the whole diff is $size bytes. Pull both digests with \`flux pull artifact\` to read it."
+                } >> "$comment"
+              fi
+            fi
+          fi
+          cat "$comment" >> "$GITHUB_STEP_SUMMARY"
+      - name: Comment the changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: ${{ steps.pin.outputs.environment }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" --jq '.[]
+            | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- check-promotion -->"))) | .id')
+          id="${ids%%$'\n'*}"
+          if [[ -z "$ENVIRONMENT" ]]; then
+            # The pull request no longer changes a pin.
+            if [[ -n "$id" ]]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$id" --silent
+            fi
+          elif [[ -n "$id" ]]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" --silent
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$NUMBER/comments" -F body=@"$RUNNER_TEMP/comment.md" --silent
+          fi

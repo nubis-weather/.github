@@ -3,92 +3,150 @@ name: Promote artifact
 on:
   workflow_call:
     inputs:
-      repository:
+      environment:
+        description: The environment to promote to, staging or production
         type: string
         required: true
-      from:
-        description: The tag of the environment that ran the artifact, for example dev
-        type: string
-        required: true
-      to:
-        description: The tag of the environment to promote to, for example staging
-        type: string
-        required: true
-      digest:
-        description: The digest to promote; it must be the one the from tag points at
-        type: string
-        default: ''
-      signer:
-        description: The caller's workflow file that signed the artifact on main
-        type: string
-        default: push.yaml
     outputs:
       digest:
-        description: Digest the to tag points at
+        description: The digest pinned on main, to sign and tag; empty when the environment has no pin
         value: ${{ jobs.promote.outputs.digest }}
+      request:
+        description: URL of the merged pull request that set the pin
+        value: ${{ jobs.promote.outputs.request }}
+      approved-by:
+        description: Logins that approved the pull request, separated by a space, or none
+        value: ${{ jobs.promote.outputs.approved-by }}
+      replaces:
+        description: The digest the environment's tag points at, or none when the tag does not exist
+        value: ${{ jobs.promote.outputs.replaces }}
 
 jobs:
   promote:
     runs-on: ubuntu-latest
-    environment: ${{ inputs.to }}
-    concurrency:
-      group: promote-artifact-${{ github.repository }}-${{ inputs.to }}
-      cancel-in-progress: false
     permissions:
       contents: read
-      packages: write
+      packages: read
+      pull-requests: read
     outputs:
-      digest: ${{ steps.resolve.outputs.digest }}
+      digest: ${{ steps.pin.outputs.digest }}
+      request: ${{ steps.request.outputs.request }}
+      approved-by: ${{ steps.request.outputs.approved-by }}
+      replaces: ${{ steps.tag.outputs.replaces }}
     steps:
-      - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
+      - name: Check the branch
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "A promotion runs on main, not on $GITHUB_REF" >&2
+            exit 1
+          fi
+      # The head of main, not the commit of the event: a late run
+      # promotes what main pins now.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: v2.10.2
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the pin
+        id: pin
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          REPOSITORY: ghcr.io/${{ github.repository }}
+        run: |
+          case "$ENVIRONMENT" in
+            staging) signer=push-dev.yaml ;;
+            production) signer=promote-staging.yaml ;;
+            *) echo "Unknown environment: $ENVIRONMENT" >&2; exit 1 ;;
+          esac
+          pin="promotions/$ENVIRONMENT.yaml"
+          if ! git ls-files --error-unmatch -- "$pin" > /dev/null 2>&1; then
+            echo "No $pin on main: nothing to promote" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          commit=$(git log --first-parent -1 --format=%H -- "$pin")
+          content=$(git show "$commit:$pin")
+          if [[ ! "$content" =~ ^artifact:\ "$REPOSITORY"@(sha256:[0-9a-f]{64})$ ]]; then
+            echo "$pin must be the one line 'artifact: $REPOSITORY@sha256:<64 hex>'" >&2
+            exit 1
+          fi
+          {
+            echo "signer=$signer"
+            echo "commit=$commit"
+            echo "digest=${BASH_REMATCH[1]}"
+          } >> "$GITHUB_OUTPUT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.pin.outputs.digest != ''
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.pin.outputs.digest != ''
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Resolve the digest of the from tag
-        id: resolve
-        env:
-          REPOSITORY: ${{ inputs.repository }}
-          FROM: ${{ inputs.from }}
-          WANT: ${{ inputs.digest }}
-        run: |
-          DIGEST=$(docker buildx imagetools inspect "$REPOSITORY:$FROM" --format '{{.Manifest.Digest}}')
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          if [[ -n "$WANT" && "$WANT" != "$DIGEST" ]]; then
-            echo "$REPOSITORY:$FROM is $DIGEST, not $WANT" >&2
-            exit 1
-          fi
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
       - name: Verify the signature
+        if: steps.pin.outputs.digest != ''
         env:
-          REF: ${{ inputs.repository }}@${{ steps.resolve.outputs.digest }}
-          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/${{ inputs.signer }}@refs/heads/main
+          REF: ghcr.io/${{ github.repository }}@${{ steps.pin.outputs.digest }}
+          IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/${{ steps.pin.outputs.signer }}@refs/heads/main
         run: |
           cosign verify \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "$IDENTITY" \
             "$REF" > /dev/null
-      - name: Move the tag
+      - name: Find the pull request that set the pin
+        id: request
+        if: steps.pin.outputs.digest != ''
+        shell: bash
         env:
-          REPOSITORY: ${{ inputs.repository }}
-          FROM: ${{ inputs.from }}
-          TO: ${{ inputs.to }}
-          DIGEST: ${{ steps.resolve.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.pin.outputs.commit }}
         run: |
-          PREVIOUS=$(docker buildx imagetools inspect "$REPOSITORY:$TO" --format '{{.Manifest.Digest}}' 2>/dev/null || echo none)
-          flux tag artifact "oci://$REPOSITORY@$DIGEST" --tag "$TO"
-          REVISION=$(docker buildx imagetools inspect "$REPOSITORY@$DIGEST" --raw | jq -r '.annotations["org.opencontainers.image.revision"] // "unknown"')
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/pulls" --jq '
+            [.[] | select(.merged_at != null and .base.ref == "main")]
+            | first // empty | [.number, .merged_at, .html_url] | @tsv')
+          if [[ -z "$pull" ]]; then
+            echo "$COMMIT set the pin and belongs to no merged pull request" >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r number merged_at url <<< "$pull"
+          # The last review of each person up to the merge counts.
+          approved_by=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls/$number/reviews" | jq -er --arg merged "$merged_at" '
+            [.[][] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")
+              | select(.submitted_at <= $merged)]
+            | group_by(.user.login) | map(max_by(.submitted_at) | select(.state == "APPROVED") | .user.login // "ghost")
+            | if length == 0 then "none" else join(" ") end')
+          echo "request=$url" >> "$GITHUB_OUTPUT"
+          echo "approved-by=$approved_by" >> "$GITHUB_OUTPUT"
+      - name: Read the tag of the environment
+        id: tag
+        if: steps.pin.outputs.digest != ''
+        env:
+          TAG: ghcr.io/${{ github.repository }}:${{ inputs.environment }}
+        run: |
+          if replaces=$(docker buildx imagetools inspect "$TAG" --format '{{.Manifest.Digest}}' 2> "$RUNNER_TEMP/inspect.log"); then
+            [[ "$replaces" =~ ^sha256:[0-9a-f]{64}$ ]]
+          elif grep -qF "$TAG: not found" "$RUNNER_TEMP/inspect.log"; then
+            replaces=none
+          else
+            cat "$RUNNER_TEMP/inspect.log" >&2
+            exit 1
+          fi
+          echo "replaces=$replaces" >> "$GITHUB_OUTPUT"
+      - name: Summarize the promotion
+        if: steps.pin.outputs.digest != ''
+        env:
+          TAG: ghcr.io/${{ github.repository }}:${{ inputs.environment }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+          REQUEST: ${{ steps.request.outputs.request }}
+          APPROVED_BY: ${{ steps.request.outputs.approved-by }}
+          REPLACES: ${{ steps.tag.outputs.replaces }}
+        run: |
           {
-            echo "### $REPOSITORY:$TO"
+            echo "### $TAG"
             echo
-            echo "| | Digest |"
+            echo "| | |"
             echo "|---|---|"
-            echo "| Before | \`$PREVIOUS\` |"
-            echo "| After ($FROM) | \`$DIGEST\` |"
-            echo
-            echo "Source revision: \`$REVISION\`"
+            echo "| Pinned on main | \`$DIGEST\` |"
+            echo "| Tag points at | \`$REPLACES\` |"
+            echo "| Request | $REQUEST |"
+            echo "| Approved by | \`$APPROVED_BY\` |"
           } >> "$GITHUB_STEP_SUMMARY"

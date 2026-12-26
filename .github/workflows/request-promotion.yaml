@@ -1,0 +1,300 @@
+name: Request promotion
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The environment to propose a promotion to, staging or production
+        type: string
+        required: true
+      labels:
+        description: Labels to put on the pull request, one per line
+        type: string
+        default: ''
+    secrets:
+      AGENT_APP_CLIENT_ID:
+        description: Client ID of the GitHub App that opens the pull request
+        required: true
+      AGENT_APP_PRIVATE_KEY:
+        description: Private key of the GitHub App
+        required: true
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: request-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Decide what to propose
+        id: decide
+        shell: bash
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          REPOSITORY: ghcr.io/${{ github.repository }}
+        run: |
+          case "$ENVIRONMENT" in
+            staging) from=dev signer=push-dev.yaml ;;
+            production) from=staging signer=promote-staging.yaml ;;
+            *) echo "Unknown environment: $ENVIRONMENT" >&2; exit 1 ;;
+          esac
+          propose_nothing() {
+            echo "reason=$1" >> "$GITHUB_OUTPUT"
+            echo "Nothing to propose for $ENVIRONMENT. $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          created() {
+            docker buildx imagetools inspect "$REPOSITORY@$1" --raw |
+              jq -er '.annotations["org.opencontainers.image.created"] | fromdateiso8601'
+          }
+
+          if ! digest=$(docker buildx imagetools inspect "$REPOSITORY:$from" --format '{{.Manifest.Digest}}' 2> "$RUNNER_TEMP/inspect.log"); then
+            if grep -qF "$REPOSITORY:$from: not found" "$RUNNER_TEMP/inspect.log"; then
+              propose_nothing "The tag \`$from\` does not exist."
+            fi
+            cat "$RUNNER_TEMP/inspect.log" >&2
+            exit 1
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+          pin="promotions/$ENVIRONMENT.yaml"
+          pinned=''
+          if [[ -e "$pin" ]]; then
+            content=$(cat "$pin")
+            if [[ ! "$content" =~ ^artifact:\ "$REPOSITORY"@(sha256:[0-9a-f]{64})$ ]]; then
+              echo "$pin must be the one line 'artifact: $REPOSITORY@sha256:<64 hex>'" >&2
+              exit 1
+            fi
+            pinned="${BASH_REMATCH[1]}"
+          fi
+          if [[ "$digest" == "$pinned" ]]; then
+            propose_nothing "\`$from\` is at \`$digest\`, which $ENVIRONMENT already pins."
+          fi
+
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/$signer@refs/heads/main" \
+            "$REPOSITORY@$digest" > /dev/null
+
+          if [[ -n "$pinned" ]]; then
+            # cosign verify fails alike for no signature and for one it cannot
+            # read, so the signatures of the three workflows must add up to
+            # those in the index: a missing one could be the promotion looked for.
+            entries=$(docker buildx imagetools inspect "$REPOSITORY:${digest/:/-}" --raw |
+              jq -er '[.manifests[] | select(.artifactType // "" | startswith("application/vnd.dev.sigstore.bundle"))] | length')
+            verified=0
+            promoted=0
+            : > "$RUNNER_TEMP/verify.log"
+            for workflow in push-dev promote-staging promote-production; do
+              count=0
+              if signatures=$(cosign verify \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/$workflow.yaml@refs/heads/main" \
+                "$REPOSITORY@$digest" 2>> "$RUNNER_TEMP/verify.log"); then
+                count=$(jq -er 'length' <<< "$signatures")
+              fi
+              verified=$((verified + count))
+              if [[ "$workflow" == "promote-$ENVIRONMENT" ]]; then
+                promoted=$count
+              fi
+            done
+            if [[ "$verified" -ne "$entries" ]]; then
+              cat "$RUNNER_TEMP/verify.log" >&2
+              echo "Verified $verified of the $entries signatures of $REPOSITORY@$digest" >&2
+              exit 1
+            fi
+            if [[ "$promoted" -gt 0 ]]; then
+              propose_nothing "\`$from\` is at \`$digest\`, which was promoted to $ENVIRONMENT before."
+            fi
+            digest_created=$(created "$digest")
+            pinned_created=$(created "$pinned")
+            if [[ "$digest_created" -le "$pinned_created" ]]; then
+              propose_nothing "\`$from\` is at \`$digest\`, which is not newer than \`$pinned\` that $ENVIRONMENT pins."
+            fi
+          fi
+          {
+            echo "from=$from"
+            echo "digest=$digest"
+            echo "pinned=$pinned"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ secrets.AGENT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AGENT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Find the open request
+        id: open
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BRANCH: promote-${{ inputs.environment }}
+        run: |
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" \
+            --jq 'first // empty | [.number, .title] | @tsv')
+          IFS=$'\t' read -r number title <<< "$pull"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+      - name: Close the open request
+        if: steps.decide.outputs.digest == '' && steps.open.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          NUMBER: ${{ steps.open.outputs.number }}
+          REASON: ${{ steps.decide.outputs.reason }}
+        run: |
+          gh pr close "$NUMBER" --repo "$GITHUB_REPOSITORY" --delete-branch --comment "Closed: nothing to promote. $REASON"
+          echo "Closed #$NUMBER" >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare the request
+        id: prepare
+        if: steps.decide.outputs.digest != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          REPOSITORY: ghcr.io/${{ github.repository }}
+          FROM: ${{ steps.decide.outputs.from }}
+          DIGEST: ${{ steps.decide.outputs.digest }}
+          PINNED: ${{ steps.decide.outputs.pinned }}
+          OPEN_NUMBER: ${{ steps.open.outputs.number }}
+          OPEN_TITLE: ${{ steps.open.outputs.title }}
+          LABELS: ${{ inputs.labels }}
+        run: |
+          short="${DIGEST#sha256:}"
+          short="${short:0:12}"
+          pin="promotions/$ENVIRONMENT.yaml"
+          branch="promote-$ENVIRONMENT"
+          title="Promote $short to $ENVIRONMENT"
+          mkdir -p promotions
+          echo "artifact: $REPOSITORY@$DIGEST" > "$pin"
+
+          # A push dismisses the approval: the open request stays as it is when
+          # merging it gives main with this pin and nothing else.
+          git add -- "$pin"
+          want=$(git write-tree)
+          git reset --quiet
+          conflict=false
+          if old=$(git rev-parse --quiet --verify "origin/$branch"); then
+            status=0
+            merged=$(git merge-tree --write-tree --no-messages HEAD "$old") || status=$?
+            # 1 means a conflict, more is a failure.
+            if [[ "$status" -gt 1 ]]; then
+              exit "$status"
+            fi
+            if [[ "$status" -eq 1 ]]; then
+              conflict=true
+            elif [[ "$merged" == "$want" && -n "$OPEN_NUMBER" && "$OPEN_TITLE" == *"$short"* ]]; then
+              labels=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$OPEN_NUMBER/labels" --jq '.[].name')
+              while read -r label; do
+                if [[ -n "$label" ]] && ! grep -qixF -- "$label" <<< "$labels"; then
+                  gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$OPEN_NUMBER/labels" -f "labels[]=$label" --silent
+                fi
+              done <<< "$LABELS"
+              echo "#$OPEN_NUMBER already proposes \`$DIGEST\` for $ENVIRONMENT" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          revision() {
+            docker buildx imagetools inspect "$REPOSITORY@$1" --raw |
+              jq -er '.annotations["org.opencontainers.image.revision"] | capture("@sha1:(?<sha>[0-9a-f]{40})$").sha'
+          }
+          # changes lists the pull requests merged after one commit up to
+          # another, and the commits pushed with none.
+          changes() {
+            local commit line
+            git log --first-parent --format=%H "$1..$2" > "$RUNNER_TEMP/commits"
+            while read -r commit; do
+              if git diff --quiet "$commit^" "$commit" -- . ':(exclude)promotions' ':(exclude).github'; then
+                continue
+              fi
+              # The comment keeps an @ in a title from mentioning anyone.
+              line=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/pulls" --jq '
+                [.[] | select(.merged_at != null and .base.ref == "main")]
+                | first // empty | "- \(.title | gsub("@"; "@<!-- -->")) (#\(.number))"')
+              if [[ -z "$line" ]]; then
+                line=$(git log -1 --format='- %s (%h)' "$commit")
+                line="${line//@/@<!-- -->}"
+              fi
+              echo "$line"
+            done < "$RUNNER_TEMP/commits"
+          }
+
+          workflow="${GITHUB_WORKFLOW_REF%%@*}"
+          workflow="${workflow##*/}"
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="$RUNNER_TEMP/body.md"
+          if [[ -n "$PINNED" ]]; then
+            from_commit=$(revision "$PINNED")
+            to_commit=$(revision "$DIGEST")
+            changes "$from_commit" "$to_commit" > "$RUNNER_TEMP/changes"
+          fi
+          {
+            echo "Promotes \`$REPOSITORY@$DIGEST\`, the artifact at \`$FROM\`, to $ENVIRONMENT."
+            echo
+            if [[ -z "$PINNED" ]]; then
+              echo "This is the first promotion to $ENVIRONMENT."
+            else
+              echo "Merged since \`$PINNED\`:"
+              echo
+              # A pull request merged as several commits is listed once.
+              awk '!seen[$0]++' "$RUNNER_TEMP/changes"
+            fi
+            echo
+            echo "_Opened by workflow $workflow, run [$GITHUB_RUN_ID]($run)_"
+          } > "$body"
+
+          user_id=$(gh api "users/$APP_SLUG%5Bbot%5D" --jq .id)
+          name="${APP_SLUG}[bot]"
+          email="${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          if [[ "$conflict" == true ]]; then
+            # create-pull-request does not rebuild a branch whose files and
+            # diff size are the same as the new ones, even when it conflicts.
+            commit=$(git -c user.name="$name" -c user.email="$email" \
+              commit-tree "$want" -p HEAD -m "$title" -m "Signed-off-by: $name <$email>")
+            git -c credential.helper='!gh auth git-credential' push --quiet \
+              --force-with-lease="refs/heads/$branch:$old" origin "$commit:refs/heads/$branch"
+          fi
+          {
+            echo "title=$title"
+            echo "body-path=$body"
+            echo "author=$name <$email>"
+          } >> "$GITHUB_OUTPUT"
+      - name: Open or update the request
+        id: request
+        if: steps.prepare.outputs.title != ''
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: main
+          branch: promote-${{ inputs.environment }}
+          add-paths: promotions/${{ inputs.environment }}.yaml
+          commit-message: ${{ steps.prepare.outputs.title }}
+          author: ${{ steps.prepare.outputs.author }}
+          committer: ${{ steps.prepare.outputs.author }}
+          signoff: true
+          title: ${{ steps.prepare.outputs.title }}
+          body-path: ${{ steps.prepare.outputs.body-path }}
+          labels: ${{ inputs.labels }}
+      - name: Summarize the request
+        if: steps.prepare.outputs.title != ''
+        env:
+          TITLE: ${{ steps.prepare.outputs.title }}
+          URL: ${{ steps.request.outputs.pull-request-url }}
+        run: |
+          test -n "$URL"
+          echo "$TITLE: $URL" >> "$GITHUB_STEP_SUMMARY"

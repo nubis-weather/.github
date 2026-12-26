@@ -10,12 +10,16 @@ on:
         description: The digest to tag; the calling workflow must have signed it
         type: string
         required: true
-      tags:
-        description: Tags to point at the digest, one per line, for example dev
+      request:
+        description: URL of the pull request the signature must be for; each of the tags must then be an environment that main pins to the digest
         type: string
         default: ''
-      seed-tags:
-        description: Tags to point at the digest only when they do not exist yet, one per line
+      commit:
+        description: The commit the artifact was built from; main must have no later change to package
+        type: string
+        default: ''
+      tags:
+        description: Tags to point at the digest, one per line, for example dev
         type: string
         default: ''
 
@@ -38,18 +42,57 @@ jobs:
       - name: Verify the signature of the calling workflow
         env:
           REF: ${{ inputs.repository }}@${{ inputs.digest }}
+          REQUEST: ${{ inputs.request }}
         run: |
           [[ "${REF#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          cosign verify \
+          # A digest promoted before carries a signature for its earlier request.
+          annotations=()
+          if [[ -n "$REQUEST" ]]; then
+            annotations=(--annotations "request=$REQUEST")
+          fi
+          cosign verify "${annotations[@]}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
             "$REF" > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.request != '' || inputs.commit != ''
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      # First attempts run in the order of the commits, in the caller's
+      # group. A re-run takes the digest of the first attempt, which main may
+      # have moved past.
+      - name: Check that main has no later change
+        if: inputs.commit != '' && github.run_attempt > 1
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main ||
+            ! git diff --quiet "$COMMIT" origin/main -- ':(top)' ':(top,exclude)promotions' ':(top,exclude).github'; then
+            echo "$COMMIT is not on main, or main has a later change to package" >&2
+            exit 1
+          fi
+      - name: Check that main still pins the digest
+        if: inputs.request != ''
+        env:
+          REF: ${{ inputs.repository }}@${{ inputs.digest }}
+          TAGS: ${{ inputs.tags }}
+        run: |
+          while read -r tag; do
+            [[ -n "$tag" ]] || continue
+            pin=$(cat "promotions/$tag.yaml")
+            if [[ "$pin" != "artifact: $REF" ]]; then
+              echo "main does not pin $REF for $tag; re-run all jobs to promote what it pins" >&2
+              exit 1
+            fi
+          done <<< "$TAGS"
       - name: Move the tags
         env:
           REPOSITORY: ${{ inputs.repository }}
           DIGEST: ${{ inputs.digest }}
           TAGS: ${{ inputs.tags }}
-          SEED_TAGS: ${{ inputs.seed-tags }}
         run: |
           digest_of() {
             docker buildx imagetools inspect "$REPOSITORY:$1" --format '{{.Manifest.Digest}}' 2>/dev/null
@@ -72,11 +115,3 @@ jobs:
             [[ -n "$tag" ]] || continue
             move "$tag"
           done <<< "$TAGS"
-          while read -r tag; do
-            [[ -n "$tag" ]] || continue
-            if digest_of "$tag" > /dev/null; then
-              echo "$REPOSITORY:$tag exists"
-            else
-              move "$tag"
-            fi
-          done <<< "$SEED_TAGS"
