@@ -41,10 +41,8 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      # First attempts run in the order of the commits, in the caller's
-      # group. A re-run of an older run would publish content main moved past.
+      # A run that starts late, or a re-run, would publish content main moved past.
       - name: Check that main has no later change
-        if: github.run_attempt > 1
         env:
           COMMIT: ${{ github.sha }}
         run: |

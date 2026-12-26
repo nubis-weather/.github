@@ -60,11 +60,10 @@ jobs:
           ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
-      # First attempts run in the order of the commits, in the caller's
-      # group. A re-run takes the digest of the first attempt, which main may
-      # have moved past.
+      # A re-run of this job alone takes the digest of the first attempt, which
+      # main may have moved past.
       - name: Check that main has no later change
-        if: inputs.commit != '' && github.run_attempt > 1
+        if: inputs.commit != ''
         env:
           COMMIT: ${{ inputs.commit }}
         run: |
