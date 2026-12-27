@@ -1,7 +1,9 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /actions/*
     schedule:
       interval: cron
       cronjob: "0 6 1,15 * *"

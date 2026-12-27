@@ -14,7 +14,7 @@ on:
         type: string
         required: true
       diff-tag:
-        description: The tag to compare with, for example dev; when the directory matches it, nothing is pushed
+        description: The environment tag to compare with, for example dev; when the directory matches it, nothing is pushed
         type: string
         default: ''
     outputs:
@@ -24,6 +24,11 @@ on:
       digest:
         description: Digest of the new or unchanged artifact
         value: ${{ jobs.push.outputs.digest }}
+      outstanding:
+        description: >-
+          'false' when the calling workflow signed the digest for the
+          environment diff-tag and that tag points at it, 'true' otherwise
+        value: ${{ jobs.push.outputs.outstanding }}
 
 jobs:
   push:
@@ -34,7 +39,14 @@ jobs:
     outputs:
       pushed: ${{ steps.push.outputs.pushed }}
       digest: ${{ steps.push.outputs.digest }}
+      outstanding: ${{ steps.outstanding.outputs.outstanding }}
     steps:
+      - name: Check the branch
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "An artifact is published from main, not from $GITHUB_REF" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Given as a commit, or origin/main is set to it instead of the head of main.
@@ -54,6 +66,7 @@ jobs:
       - uses: controlplaneio-fluxcd/distribution/actions/setup@aa5cc5ee5b5ef98bf16636b8d01183da7a6f9c8a # v2.10.2
         with:
           version: v2.10.2
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -117,3 +130,23 @@ jobs:
           [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "pushed=$pushed" >> "$GITHUB_OUTPUT"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+      - name: Check what is left to sign and tag
+        id: outstanding
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DIFF_TAG: ${{ inputs.diff-tag }}
+        run: |
+          # A registry error leaves it at true: the caller's next job checks again.
+          outstanding=true
+          if [[ -n "$DIFF_TAG" ]] &&
+            tagged=$(docker buildx imagetools inspect "$REPOSITORY:$DIFF_TAG" --format '{{.Manifest.Digest}}') &&
+            [[ "$tagged" == "$DIGEST" ]] &&
+            cosign verify \
+              --annotations "environment=$DIFF_TAG" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+              "$REPOSITORY@$DIGEST" > /dev/null; then
+            outstanding=false
+          fi
+          echo "outstanding=$outstanding" >> "$GITHUB_OUTPUT"

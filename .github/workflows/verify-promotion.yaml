@@ -1,4 +1,4 @@
-name: Promote artifact
+name: Verify promotion
 
 on:
   workflow_call:
@@ -10,19 +10,25 @@ on:
     outputs:
       digest:
         description: The digest pinned on main, to sign and tag; empty when the environment has no pin
-        value: ${{ jobs.promote.outputs.digest }}
+        value: ${{ jobs.check.outputs.digest }}
       request:
         description: URL of the merged pull request that set the pin
-        value: ${{ jobs.promote.outputs.request }}
+        value: ${{ jobs.check.outputs.request }}
       approved-by:
         description: Logins that approved the pull request, separated by a space, or none
-        value: ${{ jobs.promote.outputs.approved-by }}
+        value: ${{ jobs.check.outputs.approved-by }}
       replaces:
         description: The digest the environment's tag points at, or none when the tag does not exist
-        value: ${{ jobs.promote.outputs.replaces }}
+        value: ${{ jobs.check.outputs.replaces }}
+      outstanding:
+        description: >-
+          'false' when the calling workflow signed the digest for the request
+          and the environment's tag points at it, 'true' otherwise; empty when
+          the environment has no pin
+        value: ${{ jobs.check.outputs.outstanding }}
 
 jobs:
-  promote:
+  check:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -33,6 +39,7 @@ jobs:
       request: ${{ steps.request.outputs.request }}
       approved-by: ${{ steps.request.outputs.approved-by }}
       replaces: ${{ steps.tag.outputs.replaces }}
+      outstanding: ${{ steps.outstanding.outputs.outstanding }}
     steps:
       - name: Check the branch
         run: |
@@ -131,6 +138,26 @@ jobs:
             exit 1
           fi
           echo "replaces=$replaces" >> "$GITHUB_OUTPUT"
+      - name: Check what is left to sign and tag
+        id: outstanding
+        if: steps.pin.outputs.digest != ''
+        env:
+          REPOSITORY: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ steps.pin.outputs.digest }}
+          REQUEST: ${{ steps.request.outputs.request }}
+          REPLACES: ${{ steps.tag.outputs.replaces }}
+        run: |
+          # A registry error leaves it at true: the caller's next job checks again.
+          outstanding=true
+          if [[ "$REPLACES" == "$DIGEST" ]] &&
+            cosign verify \
+              --annotations "request=$REQUEST" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/${GITHUB_WORKFLOW_REF}" \
+              "$REPOSITORY@$DIGEST" > /dev/null; then
+            outstanding=false
+          fi
+          echo "outstanding=$outstanding" >> "$GITHUB_OUTPUT"
       - name: Summarize the promotion
         if: steps.pin.outputs.digest != ''
         env:

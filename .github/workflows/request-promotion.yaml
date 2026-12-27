@@ -20,7 +20,9 @@ on:
         required: true
 
 jobs:
-  request:
+  open:
+    # The caller's job runs after a skipped one, which must not skip this job.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     concurrency:
       group: request-${{ inputs.environment }}
@@ -94,23 +96,31 @@ jobs:
             # cosign verify fails alike for no signature and for one it cannot
             # read, so the signatures of the three workflows must add up to
             # those in the index: a missing one could be the promotion looked for.
-            entries=$(docker buildx imagetools inspect "$REPOSITORY:${digest/:/-}" --raw |
-              jq -er '[.manifests[] | select(.artifactType // "" | startswith("application/vnd.dev.sigstore.bundle"))] | length')
-            verified=0
-            promoted=0
-            : > "$RUNNER_TEMP/verify.log"
-            for workflow in push-dev promote-staging promote-production; do
-              count=0
-              if signatures=$(cosign verify \
-                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-                --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/$workflow.yaml@refs/heads/main" \
-                "$REPOSITORY@$digest" 2>> "$RUNNER_TEMP/verify.log"); then
-                count=$(jq -er 'length' <<< "$signatures")
+            # A promotion can sign this digest between the two reads, so a count
+            # that does not add up is taken again.
+            for attempt in 1 2 3; do
+              entries=$(docker buildx imagetools inspect "$REPOSITORY:${digest/:/-}" --raw |
+                jq -er '[.manifests[] | select(.artifactType // "" | startswith("application/vnd.dev.sigstore.bundle"))] | length')
+              verified=0
+              promoted=0
+              : > "$RUNNER_TEMP/verify.log"
+              for workflow in push-dev promote-staging promote-production; do
+                count=0
+                if signatures=$(cosign verify \
+                  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                  --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/$workflow.yaml@refs/heads/main" \
+                  "$REPOSITORY@$digest" 2>> "$RUNNER_TEMP/verify.log"); then
+                  count=$(jq -er 'length' <<< "$signatures")
+                fi
+                verified=$((verified + count))
+                if [[ "$workflow" == "promote-$ENVIRONMENT" ]]; then
+                  promoted=$count
+                fi
+              done
+              if [[ "$verified" -eq "$entries" || "$attempt" -eq 3 ]]; then
+                break
               fi
-              verified=$((verified + count))
-              if [[ "$workflow" == "promote-$ENVIRONMENT" ]]; then
-                promoted=$count
-              fi
+              sleep 15
             done
             if [[ "$verified" -ne "$entries" ]]; then
               cat "$RUNNER_TEMP/verify.log" >&2
@@ -244,18 +254,19 @@ jobs:
             changes "$from_commit" "$to_commit" > "$RUNNER_TEMP/changes"
           fi
           {
-            echo "Promotes \`$REPOSITORY@$DIGEST\`, the artifact at \`$FROM\`, to $ENVIRONMENT."
+            echo "Merging this pull request promotes the below changes from **$FROM** to **$ENVIRONMENT**."
             echo
             if [[ -z "$PINNED" ]]; then
-              echo "This is the first promotion to $ENVIRONMENT."
-            else
-              echo "Merged since \`$PINNED\`:"
-              echo
+              echo "- First promotion to $ENVIRONMENT: everything in the artifact is new."
+            elif [[ -s "$RUNNER_TEMP/changes" ]]; then
               # A pull request merged as several commits is listed once.
               awk '!seen[$0]++' "$RUNNER_TEMP/changes"
+            else
+              echo "- No merged change was found between the two artifacts."
             fi
             echo
-            echo "_Opened by workflow $workflow, run [$GITHUB_RUN_ID]($run)_"
+            echo "---"
+            echo "_Opened by GitHub workflow \`$workflow\`, run [$GITHUB_RUN_ID]($run)._"
           } > "$body"
 
           user_id=$(gh api "users/$APP_SLUG%5Bbot%5D" --jq .id)
