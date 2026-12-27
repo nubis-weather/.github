@@ -83,6 +83,8 @@ jobs:
           REVISION: ${{ github.ref }}@sha1:${{ github.sha }}
           # A merged pin or a workflow change is not new content.
           IGNORED: /promotions/,/.github/
+        # With pipefail, so a failed push does not pass as an empty digest.
+        shell: bash
         run: |
           digest_of() {
             if docker buildx imagetools inspect "$REPOSITORY:$1" --format '{{.Manifest.Digest}}' 2> "$RUNNER_TEMP/inspect.log"; then
