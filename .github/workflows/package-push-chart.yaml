@@ -20,6 +20,7 @@ on:
 jobs:
   package-push:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: publish-chart-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false

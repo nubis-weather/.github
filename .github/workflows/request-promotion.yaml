@@ -24,6 +24,7 @@ jobs:
     # The caller's job runs after a skipped one, which must not skip this job.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: request-${{ inputs.environment }}
       cancel-in-progress: false

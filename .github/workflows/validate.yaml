@@ -23,6 +23,7 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -89,8 +90,6 @@ jobs:
               build-args: REVISION=${{ github.sha }}
           - uses: jdx/arbitre@5af0583c9b2d2fa84da88c0fa459e941abdee12b # v3.2.0
             if: steps.kinds.outputs.actions == 'true'
-            with:
-              profile: correctness
           - uses: fluxcd/flux-schema/actions/validate@e7bbf7df6b65276c0b208162ff4d6d6c2ca57eb5 # v0.18.1
             if: steps.kinds.outputs.manifests == 'true'
           - name: Validate charts
