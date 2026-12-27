@@ -55,8 +55,11 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: inputs.version != ''
       - name: Refuse to overwrite a released version
         if: inputs.version != ''
+        shell: bash
         env:
           IMAGE: ${{ inputs.image || format('ghcr.io/{0}', github.repository) }}
           VERSION: ${{ inputs.version }}
@@ -66,10 +69,30 @@ jobs:
             exit 1
           fi
           if out=$(docker buildx imagetools inspect "$IMAGE:$VERSION" 2>&1); then
-            echo "$IMAGE:$VERSION exists: versions are immutable" >&2
-            exit 1
-          fi
-          if ! grep -q "not found" <<< "$out"; then
+            # A version is released once it is signed. One with no signature is
+            # left by a run that stopped before the signing, and is built again.
+            # "no signatures found" also follows a failed read, so the tag cosign
+            # keeps the signatures under on GHCR must be missing too.
+            digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+            if sig=$(cosign verify \
+              --certificate-identity-regexp '.*' --certificate-oidc-issuer-regexp '.*' \
+              "$IMAGE@$digest" 2>&1 > /dev/null); then
+              echo "$IMAGE:$VERSION is released: versions are immutable" >&2
+              exit 1
+            fi
+            if ! grep -q 'no signatures found' <<< "$sig"; then
+              echo "$sig" >&2
+              exit 1
+            fi
+            if tag=$(docker buildx imagetools inspect "$IMAGE:sha256-${digest#sha256:}" 2>&1); then
+              echo "$IMAGE:$VERSION has signatures that cosign did not read" >&2
+              exit 1
+            elif ! grep -q "not found" <<< "$tag"; then
+              echo "$tag" >&2
+              exit 1
+            fi
+            echo "::notice::$IMAGE:$VERSION exists unsigned: building it again"
+          elif ! grep -q "not found" <<< "$out"; then
             echo "$out" >&2
             exit 1
           fi

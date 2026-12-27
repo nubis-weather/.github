@@ -52,7 +52,13 @@ jobs:
           fi
           helm package "$CHART" --version "$VERSION" --destination "$dir"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
-      - name: Log in to GHCR
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Log in to GHCR with Helm
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -69,8 +75,31 @@ jobs:
         run: |
           name=$(yq -er '.name' "$CHART/Chart.yaml")
           if helm show chart "${REGISTRY%/}/$name" --version "$VERSION" >/dev/null 2>"$DIR/lookup.log"; then
-            echo "Chart $name version $VERSION already exists" >&2
-            exit 1
+            repo=${REGISTRY#oci://}
+            repo="${repo%/}/$name"
+            # A version is released once it is signed. One with no signature is
+            # left by a run that stopped before the signing, and is pushed again.
+            # "no signatures found" also follows a failed read, so the tag cosign
+            # keeps the signatures under on GHCR must be missing too.
+            digest=$(docker buildx imagetools inspect "$repo:$VERSION" --format '{{.Manifest.Digest}}')
+            if sig=$(cosign verify \
+              --certificate-identity-regexp '.*' --certificate-oidc-issuer-regexp '.*' \
+              "$repo@$digest" 2>&1 > /dev/null); then
+              echo "Chart $name version $VERSION is released: versions are immutable" >&2
+              exit 1
+            fi
+            if ! grep -q 'no signatures found' <<< "$sig"; then
+              echo "$sig" >&2
+              exit 1
+            fi
+            if tag=$(docker buildx imagetools inspect "$repo:sha256-${digest#sha256:}" 2>&1); then
+              echo "Chart $name version $VERSION has signatures that cosign did not read" >&2
+              exit 1
+            elif ! grep -q "not found" <<< "$tag"; then
+              echo "$tag" >&2
+              exit 1
+            fi
+            echo "::notice::Chart $name version $VERSION exists unsigned: pushing it again"
           elif ! grep -Eiq ': not found$|: (manifest_unknown|name_unknown):|: 404 not found' "$DIR/lookup.log"; then
             cat "$DIR/lookup.log" >&2
             exit 1

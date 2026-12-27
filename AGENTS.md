@@ -27,7 +27,7 @@ This repository is released on `vX.Y.Z` tags. Callers pin a release by its full 
 ## Inputs
 
 - **Image:** `image` is the untagged image name (empty defaults to `ghcr.io/${{ github.repository }}`). `context` is the build context (default `.`); `dockerfile` is relative to the repository root (default `Dockerfile`). `platforms` defaults to `linux/amd64,linux/arm64`. `version`, `MAJOR.MINOR.PATCH` without `v`, publishes a release instead of `main`.
-- **Chart:** `path` is the chart directory. `version` must be numeric `MAJOR.MINOR.PATCH`, without `v`. Both are required. Versions are immutable. `registry` defaults to `oci://ghcr.io/${{ github.repository_owner }}/charts`; Helm appends the chart name.
+- **Chart:** `path` is the chart directory. `version` must be numeric `MAJOR.MINOR.PATCH`, without `v`. Both are required. `registry` defaults to `oci://ghcr.io/${{ github.repository_owner }}/charts`; Helm appends the chart name.
 - **Push artifact:** `path` is the directory to package using Flux's default exclusions. `repository` is the lowercase OCI repository, without `oci://`, tag or digest. `tag` is the tag to push to: `main-<full commit SHA>`. All three are required. `diff-tag`, for example `dev`, is the environment tag to compare with, the one the caller then moves.
 - **Tag artifact:** `repository` and `digest` are required. The digest must carry a signature whose certificate names the calling workflow at the calling ref, as the caller makes it in the same job. With `request`, a pull request URL, that signature must carry the annotation `request=<url>`, and each of `tags` must be an environment that `main` pins to the digest. With `commit`, the commit the artifact was built from, the job fails when `main` has a later change outside `promotions/` and `.github/`; set it for a tag that has no pin, such as `dev`. `tags`, one per line, are moved to the digest, for example `dev` or `production`.
 - **Check promotion:** no inputs. It fails on events other than `pull_request` and `push`.
@@ -57,6 +57,8 @@ The org's own workflows are the examples:
 ## Publishing order
 
 A GitOps artifact is pushed to a tag unique to its commit, signed by the caller, and only then is an environment tag moved to it, so a cluster never follows an unsigned digest. A rerun after a failed sign or tag takes the same digest.
+
+An image or chart version is released once it is signed, and is then immutable. A version in the registry with no signature is left by a run that stopped between the push and the signing: the next run pushes it again, and the caller signs what that run pushed.
 
 Callers serialize their own runs:
 - `push-dev.yaml` holds one concurrency group per repository for the whole workflow, so `dev` moves in the order of the commits; a newer push replaces a queued one.
